@@ -2,237 +2,163 @@
 
 ## 1. High-Level Overview
 
-**zai-code-bot** is a JavaScript GitHub Action that provides automated PR code review and interactive `/zai` commands powered by Z.ai models. It runs in GitHub Actions workflows and responds to pull request events and comment commands.
+This repository is a GitHub Action, not a long-running service (`Observed`: `action.yml` declares `using: "node20"` with `main: "dist/index.js"`). The packaged bundle is executed by the GitHub Actions runner in response to webhook events; there is no standalone server process (`Observed`: `package.json` has no `start` script, only `build` and `test`).
 
-**Observed Purpose**: The system solves two problems:
-1. Automatic code review when PRs are opened or updated
-2. Interactive assistant commands for asking questions, explaining code, suggesting improvements, and more
+Its purpose, as declared by inputs and command surface, is twofold (`Observed`: `action.yml` inputs, `README.md` "Commands" section):
 
-**Paradigm**: Event-driven action with command dispatch pattern. GitHub events flow through a central orchestrator (`src/index.js`) which parses, authorizes, and routes to specialized handlers.
+- Automatic pull-request code review driven by the Z.ai API.
+- Collaborator-gated `/zai` PR comment commands (`ask`, `review`, `explain`, `describe`, `impact`, `help`) plus a scheduled-task execution mode.
 
-**Evidence Anchors**:
-- `action.yml` — GitHub Action metadata, declares Node 20 runtime and `dist/index.js` entrypoint
-- `src/index.js` — Main orchestrator with event routing and command dispatch
-- `src/lib/handlers/` — Command-specific implementations (6 handlers)
-- `package.json` — Declares `@actions/core` and `@actions/github` dependencies
-- `.github/workflows/ci.yml` — CI pipeline with test/build/drift-check gates
+The overarching paradigm is an **event-driven webhook processor**: GitHub webhook events enter through a single `run()` entrypoint, are classified by event type, and are dispatched into either an auto-review flow or a parse → authorize → handler command pipeline (`Observed`: `src/index.js` functions `run`, `handlePullRequestEvent`, `handleIssueCommentEvent`, `handlePullRequestReviewCommentEvent`, `dispatchCommand`).
 
----
+Evidence anchors: `action.yml`, `package.json`, `src/index.js`, `src/lib/`, `.github/workflows/ci.yml`, `README.md`.
 
 ## 2. System Architecture (Logical)
 
-The system has four logical layers:
+Three logical layers, with strictly downward dependency direction:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    GitHub Events Layer                       │
-│  (pull_request, issue_comment, pull_request_review_comment) │
-└──────────────────────────┬──────────────────────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│                   Event Router (src/index.js)                │
-│  • Event type detection (events.js)                         │
-│  • Command parsing (commands.js)                            │
-│  • Authorization gating (auth.js)                           │
-└──────────────────────────┬──────────────────────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│                 Command Handlers (lib/handlers/)             │
-│  ask | describe | explain | help | impact | review          │
-└──────────────────────────┬──────────────────────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    External Services                         │
-│  • Z.ai API (api.js)     • GitHub API (octokit)             │
-└─────────────────────────────────────────────────────────────┘
+1. **Orchestration layer** — `src/index.js`. Owns the GitHub Actions runtime binding, event-type classification, and the high-level auto-review vs. command pipelines. The only module that reads `github.context` directly and wires handlers to the GitHub event loop.
+2. **Services layer** — `src/lib/*.js`. Cross-cutting, command-agnostic infrastructure: command parsing, authorization/fork policy, PR context fetching, comment lifecycle (markers + threading + reactions), API client with retry, logging/error categorization, continuity-state persistence, and prompt token budgeting.
+3. **Handler layer** — `src/lib/handlers/*.js`. Per-command logic (prompt construction, API call, response formatting). Registered in `src/lib/handlers/index.js` and selected by `dispatchCommand`.
+
+Dependency direction:
+
+```text
+GitHub Actions runtime
+        │
+        ▼
+ src/index.js  (orchestration)
+        │
+        ▼
+ src/lib/*.js  (services)
+        │
+        ▼
+ src/lib/handlers/*.js  (commands)
+        │
+        ▼
+ src/lib/api.js + src/lib/pr-context.js  (external I/O: Z.ai, GitHub)
 ```
 
-**Dependency Direction**:
-- `src/index.js` → `src/lib/*` → handlers → external APIs
-- Handlers may depend on utilities (`api.js`, `comments.js`, `context.js`, etc.)
-- Utilities do NOT depend on handlers
-- No circular dependencies observed
+Key boundaries:
 
-**Intentional Non-Dependencies**:
-- `dist/` is generated output — never imported by source
-- Test files do not import from `dist/`
-- Handlers do not directly import from each other
-
----
+- **Generated vs. source boundary.** `dist/index.js` is the only artifact GitHub executes; `src/` is the maintained source. This is enforced by CI (`Observed`: `.github/workflows/ci.yml` `dist-drift` job fails on uncommitted `dist/` changes).
+- **Authorization precedes execution.** Command handlers must not run before collaborator/fork authorization. The dedicated gate `enforceCommandAuthorization` sits between parsing and dispatch (`Observed`: `src/index.js`; reinforced by `src/lib/auth.js`, `AGENTS.md` anti-patterns).
+- **Handlers do not own GitHub I/O directly.** They receive a shared context structure and call into service modules (`api.js`, `pr-context.js`, `comments.js`) rather than touching Octokit ad hoc (`Inferred` from `buildHandlerContext` in `src/lib/context.js` and handler signatures in `src/lib/handlers/AGENTS.md`).
+- **Not a server, not a library.** There is no HTTP listener and no published package entrypoint for programmatic consumption (`Observed`: `package.json` `main` points at `dist/index.js` for the Action runtime only).
 
 ## 3. Code Map (Physical)
 
-```
-zai-code-bot/
+```text
+.
+├── action.yml                 # Action manifest: inputs + node20 entrypoint contract
 ├── src/
-│   ├── index.js              # Main orchestrator: event routing, command dispatch
+│   ├── index.js               # Runtime entrypoint: event routing + pipelines
 │   └── lib/
-│       ├── api.js            # Z.ai HTTP client with retry/backoff
-│       ├── auth.js           # Collaborator/fork authorization policy
-│       ├── code-scope.js     # Sliding window + enclosing block extraction
-│       ├── commands.js       # /zai parser, command allowlist
-│       ├── comments.js       # Marker-based idempotent comments, reactions
-│       ├── context.js        # Context budget, line extraction utilities
-│       ├── continuity.js     # Hidden marker state persistence
-│       ├── events.js         # Event type detection, anti-loop filtering
-│       ├── logging.js        # Structured logging, error categorization
-│       ├── pr-context.js     # PR file fetching, large file scoping
-│       └── handlers/
-│           ├── index.js      # Handler registry (HANDLERS map)
-│           ├── ask.js        # /zai ask — Q&A with continuity state
-│           ├── describe.js   # /zai describe — PR description from commits
-│           ├── explain.js    # /zai explain — line range explanation
-│           ├── help.js       # /zai help — static help output
-│           ├── impact.js     # /zai impact — risk analysis + auto-labeling
-│           └── review.js     # /zai review — targeted file review
-│
-├── tests/
-│   ├── *.test.js             # Module-level unit tests
-│   ├── handlers/             # Handler-specific tests
-│   ├── helpers/              # Shared mocks and fixtures
-│   ├── fixtures/             # Static test payloads
-│   └── integration/          # End-to-end pipeline tests
-│
-├── dist/
-│   ├── index.js              # Bundled action (ncc output, DO NOT EDIT)
-│   └── licenses.txt          # Third-party license notices
-│
-├── .github/workflows/
-│   ├── ci.yml                # CI: test, build, dist-drift, security-audit
-│   └── code-review.yml       # Example consumer workflow
-│
-├── action.yml                # GitHub Action inputs and runtime config
-├── package.json              # Dependencies and build scripts
-└── AGENTS.md                 # AI agent knowledge base (micro-level docs)
+│       ├── commands.js        # `/zai` parser + command allowlist
+│       ├── auth.js            # Collaborator + fork authorization policy
+│       ├── context.js         # Shared handler context (files, ranges, truncation)
+│       ├── pr-context.js      # PR files, file-at-ref, base/head ref resolution
+│       ├── changed-files.js   # Paginated changed-files fetch (3000-file API ceiling)
+│       ├── comments.js        # Marker upsert, threaded replies, reactions
+│       ├── api.js             # Z.ai HTTP client + retry wrapper
+│       ├── logging.js         # Categorized safe errors / logger wrappers
+│       ├── continuity.js      # Hidden-marker state persistence across turns
+│       ├── code-scope.js      # Token/character budgeting for prompts
+│       ├── auto-review.js     # Large-PR batching + synthesis
+│       ├── events.js          # Event-type detection for routing
+│       ├── config/
+│       │   └── scheduled-config.js   # Parses `.zai-scheduled.yml` task config
+│       └── handlers/          # Per-command modules; see `src/lib/handlers/AGENTS.md`
+├── tests/                     # Vitest suite: unit + `tests/integration/` e2e pipelines
+├── dist/                      # Generated ncc bundle (CI executes dist/index.js)
+└── .github/workflows/
+    ├── ci.yml                 # test / build / dist-drift / security-audit gates
+    └── code-review.yml        # Consumer usage example (not runtime logic)
 ```
 
-**Where to Find X**:
-- Event routing logic → `src/index.js` (functions: `run`, `handlePullRequestEvent`, `handleIssueCommentEvent`, `dispatchCommand`)
-- Command parsing → `src/lib/commands.js`
-- Authorization rules → `src/lib/auth.js`
-- Comment posting logic → `src/lib/comments.js`
-- API retry behavior → `src/lib/api.js`
-- Adding a new command → `src/lib/handlers/` + register in `commands.js` and `handlers/index.js`
-
----
+Omitted as non-architectural: `node_modules/`, coverage output, editor config, lockfiles.
 
 ## 4. Life of a Request / Primary Data Flow
 
-### PR Auto-Review Flow
-```
-GitHub: pull_request (opened/synchronize)
-    │
-    ▼
-src/index.js:handlePullRequestEvent()
-    │
-    ├─► events.js:shouldProcessEvent() ──► Filter bots, validate PR
-    │
-    ├─► context.js:fetchChangedFiles() ──► Get file list from GitHub
-    │
-    ├─► Build review prompt from diffs
-    │
-    ├─► api.js:createApiClient().call() ──► Z.ai API
-    │
-    └─► comments.js:upsertComment() ──► Post/update review comment
+The runtime is triggered once per webhook event by the Actions runner (`Observed`: `action.yml` `node20` runtime; `src/index.js` `run()`).
+
+**Command path** (issue comment or review comment):
+
+```text
+GitHub webhook event
+  → src/index.js: run()
+  → handleIssueCommentEvent | handlePullRequestReviewCommentEvent
+  → src/lib/commands.js: parseCommand          (extract + validate `/zai` command)
+  → src/index.js: enforceCommandAuthorization  (collaborator + fork gate via src/lib/auth.js)
+  → src/index.js: dispatchCommand (switch on command)
+  → src/lib/handlers/<cmd>.js                  (prompt build, context via src/lib/context.js + pr-context.js)
+  → src/lib/api.js: callWithRetry → Z.ai       (external LLM call)
+  → src/lib/comments.js: upsertComment         (marker-idempotent, threaded reply, reaction)
 ```
 
-### Command Flow (e.g., `/zai ask`)
-```
-GitHub: issue_comment or pull_request_review_comment
-    │
-    ▼
-src/index.js:handleIssueCommentEvent()
-    │
-    ├─► events.js:shouldProcessEvent() ──► Skip non-PR comments, bots
-    │
-    ├─► commands.js:parseCommand() ──► Extract command + args
-    │
-    ├─► auth.js:checkForkAuthorization() ──► Gate access
-    │
-    ├─► comments.js:setReaction(THINKING) ──► Visual feedback
-    │
-    ├─► dispatchCommand() ──► Route to handler
-    │       │
-    │       ▼
-    │   handlers/ask.js:handleAskCommand()
-    │       │
-    │       ├─► continuity.js:loadContinuityState() ──► Load prior context
-    │       ├─► Build prompt with PR context
-    │       ├─► api.js:apiClient.call() ──► Z.ai API
-    │       └─► comments.js:upsertComment({ replyToId }) ──► Threaded reply
-    │
-    └─► comments.js:setReaction(ROCKET or X) ──► Final status
+The handler dispatch `switch` over `command` lives in `src/index.js` (`Observed`: `case 'help'`, `'review'`, `'explain'`, `'describe'`, `'ask'`, `'impact'`, `'update-agents'`).
+
+**Auto-review path** (pull_request events):
+
+```text
+GitHub pull_request event
+  → handlePullRequestEvent
+  → src/lib/changed-files.js: fetchAllChangedFiles   (pagination, 3000-file ceiling)
+  → src/lib/auto-review.js: createReviewBatches       (large-PR chunking, token budgeting)
+  → executeReviewBatch → src/lib/api.js → Z.ai
+  → src/lib/comments.js: upsertComment                (marker create/update)
 ```
 
----
+**Scheduled-task path**: enabled by the `ZAI_SCHEDULED_*` inputs (`Observed`: `action.yml`); configuration is loaded by `src/lib/config/scheduled-config.js` and executed by `src/lib/handlers/scheduled.js`. The precise scheduling trigger source is `Inferred` to be the Action's scheduled workflow invocation from `README.md`/`action.yml`, not a self-contained scheduler.
 
 ## 5. Architectural Invariants & Constraints
 
-### 5.1 Build Artifact Integrity
-- **Rule**: Never edit `dist/index.js` or `dist/licenses.txt` by hand
-- **Rationale**: These are generated by `ncc` bundler; manual edits will be overwritten and cause drift failures
-- **Enforcement**: CI `dist-drift` job fails if `dist/` differs from build output
+- **Rule:** The GitHub runtime executes `dist/index.js` only; all maintained logic lives in `src/`.
+  - **Rationale:** Single deployable artifact, auditable source-of-truth.
+  - **Enforcement / Signals (Observed):** `action.yml` `main: "dist/index.js"`; `.github/workflows/ci.yml` `dist-drift` job fails on uncommitted `dist/` changes.
 
-### 5.2 Source-Build Consistency
-- **Rule**: Every source change must be accompanied by a rebuild and commit of `dist/`
-- **Rationale**: GitHub Actions executes `dist/index.js`, not source files
-- **Enforcement**: CI `dist-drift` check; convention documented in `AGENTS.md`
+- **Rule:** Source changes must be rebuilt (`npm run build`) and `dist/index.js` + `dist/licenses.txt` committed together.
+  - **Rationale:** CI executes the bundle, not the source tree.
+  - **Enforcement / Signals (Observed):** `package.json` `build` script; `ci.yml` dist-drift gate.
 
-### 5.3 Authorization Gating
-- **Rule**: All command handlers must check authorization before execution
-- **Rationale**: Prevents unauthorized users from consuming API quota or injecting prompts
-- **Enforcement**: `auth.js:checkForkAuthorization()` called in `handleIssueCommentEvent()` before dispatch
+- **Rule:** Command handlers run only after `enforceCommandAuthorization` succeeds (collaborator status + fork policy).
+  - **Rationale:** Prevents unauthorized or fork-secret-leaking execution.
+  - **Enforcement / Signals (Observed):** dedicated function in `src/index.js`; `src/lib/auth.js`; `AGENTS.md` anti-patterns.
 
-### 5.4 Idempotent Comments
-- **Rule**: All bot comments must include a unique HTML marker for upsert logic
-- **Rationale**: Prevents duplicate comment spam on re-runs or multiple triggers
-- **Enforcement**: `comments.js:upsertComment()` requires `marker` parameter; `findCommentByMarker()` deduplicates
+- **Rule:** Command execution is scoped to PR contexts — issue comments on non-PR issues must not dispatch handlers.
+  - **Rationale:** Commands are PR-contextual (`review`, `explain`, etc.).
+  - **Enforcement / Signals (Observed):** `handleIssueCommentEvent` uses `issue?.number` and PR presence checks.
 
-### 5.5 Threaded Command Replies
-- **Rule**: Command responses must be threaded to the invoking comment via `replyToId`
-- **Rationale**: Maintains conversation context, avoids top-level comment clutter
-- **Enforcement**: `upsertComment()` called with `replyToId: commentId` in handlers
+- **Rule:** Handlers must not pass unbounded diffs/patches into prompts; sizing is bounded via `src/lib/code-scope.js` and `src/lib/context.js`.
+  - **Rationale:** Deterministic token budgets and prompt safety.
+  - **Enforcement / Signals (Observed + Inferred):** `code-scope.js`, `auto-review.js` batching; `AGENTS.md` anti-patterns.
 
-### 5.6 Context Budget
-- **Rule**: All prompts must be bounded; never pass unbounded file content to LLM
-- **Rationale**: Prevents token overflow and API failures on large files
-- **Enforcement**: `context.js:truncateContext()` with `DEFAULT_MAX_CHARS = 8000`; `code-scope.js` for large file windows
+- **Rule:** Automated comments are idempotent and threaded via marker constants and `replyToId`.
+  - **Rationale:** Avoids duplicate spam; ties responses to the invoking comment.
+  - **Enforcement / Signals (Observed):** `src/lib/comments.js` `upsertComment`; marker assertions in `tests/integration/`.
 
-### 5.7 No Secret Leakage
-- **Rule**: Error messages and logs must never contain API keys, tokens, or credentials
-- **Rationale**: Security; logs are visible in GitHub Actions UI
-- **Enforcement**: `api.js:sanitizeErrorMessage()` strips Bearer tokens and API keys; `logging.js:redactSensitiveData()` redacts sensitive fields from log objects
+- **Rule:** No raw exception internals or secrets are surfaced in PR comments.
+  - **Rationale:** User-safe failure reporting.
+  - **Enforcement / Signals (Observed + Inferred):** `src/lib/logging.js` categorized safe errors; handler conventions in `AGENTS.md`.
 
-### 5.8 Anti-Loop Protection
-- **Rule**: Bot must not respond to its own comments
-- **Rationale**: Prevents infinite comment loops
-- **Enforcement**: `events.js:isBotComment()` rejects bot-authored comments
+- **Rule:** The services layer (`src/lib/*.js`) stays policy-centric; orchestration stays in `src/index.js`; command-specific logic stays in `src/lib/handlers/`.
+  - **Rationale:** Layered separation of concerns.
+  - **Enforcement / Signals (Observed + Inferred):** layout convention documented in `src/lib/AGENTS.md`; not machine-enforced.
 
----
+- **Rule:** External I/O (Z.ai, GitHub) is funneled through `src/lib/api.js` and `src/lib/pr-context.js` rather than ad-hoc calls in handlers.
+  - **Rationale:** Centralized retry, size limits, and user-safe fallbacks.
+  - **Enforcement / Signals (Inferred):** handler signatures and shared-context pattern; documented in `src/lib/handlers/AGENTS.md`.
 
 ## 6. Documentation Strategy
 
-### Hierarchy
-- **`ARCHITECTURE.md`** (this file) — High-level map, invariants, and data flow
-- **`AGENTS.md`** — Project knowledge base for AI agents; includes code map and conventions
-- **`src/lib/handlers/AGENTS.md`** — Handler-specific patterns and testing guidance
-- **`tests/AGENTS.md`** — Test strategy and fixture conventions
-- **`README.md`** — User-facing quickstart and command reference
-- **`CONTRIBUTING.md`** — Developer contribution guidelines
+`ARCHITECTURE.md` (this file) is the global map and invariant catalog: it describes layers, dependency direction, entrypoints, and hard rules that span the whole repository.
 
-### What Goes Where
-| Information Type | Location |
-|------------------|----------|
-| System overview, layer diagram | `ARCHITECTURE.md` |
-| Where to find specific logic | `AGENTS.md` CODE MAP section |
-| Handler implementation patterns | `src/lib/handlers/AGENTS.md` |
-| Test conventions and fixtures | `tests/AGENTS.md` |
-| User command syntax | `README.md` |
-| Adding new commands/modules | `AGENTS.md` + `ARCHITECTURE.md` invariants |
-| CI/CD pipeline details | `.github/workflows/ci.yml` (self-documenting) |
+Local, subtree-specific detail lives in the existing `AGENTS.md` tree:
 
-### Module-Level Docs
-Individual modules (e.g., `api.js`, `auth.js`) do not have separate README files. Instead:
-- Function-level comments explain purpose and parameters
-- `AGENTS.md` provides the "where to look" map
-- `tests/*.test.js` serve as executable documentation for expected behavior
+- `AGENTS.md` — repository overview, code map, build/test commands, gotchas.
+- `src/lib/AGENTS.md` — services-layer module guide.
+- `src/lib/handlers/AGENTS.md` — per-command handler guide.
+- `tests/AGENTS.md` — test strategy and suite layout.
+- `tests/integration/AGENTS.md` — end-to-end pipeline test guide.
+
+Global architecture concerns (boundaries, data flow, invariants) belong here. Local concerns (which function implements which command, which test covers which scenario, local conventions) belong in the corresponding `AGENTS.md`. `README.md` documents user-facing inputs, commands, and consumer usage; `.github/workflows/code-review.yml` is a consumer example, not runtime logic.
